@@ -69,26 +69,37 @@ const HASH_TO_PAGE: Record<string, string> = Object.fromEntries(
   Object.entries(PAGE_TO_HASH).map(([k, v]) => [v, k])
 );
 
-function parseHash(hash: string): { page: string; productId?: string; categoryId?: string } {
-  const path = hash.replace(/^#/, '') || '/';
+function slugify(text: string): string {
+  return text
+    .toString()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function parseRoute(pathname: string, hash: string): { page: string; productId?: string; categoryId?: string } {
+  const path = (hash.startsWith('#/') ? hash.replace(/^#/, '') : pathname) || '/';
   
-  // Product detail: /produto/:id
+  // Product detail: /produto/:idOrSlug
   const productMatch = path.match(/^\/produto\/(.+)$/);
-  if (productMatch) return { page: 'detail', productId: productMatch[1] };
+  if (productMatch) return { page: 'detail', productId: decodeURIComponent(productMatch[1]) };
 
   // Store with category: /loja/:categoryId
   const storeCatMatch = path.match(/^\/loja\/(.+)$/);
-  if (storeCatMatch) return { page: 'store', categoryId: storeCatMatch[1] };
+  if (storeCatMatch) return { page: 'store', categoryId: decodeURIComponent(storeCatMatch[1]) };
 
   // Static pages
   const page = HASH_TO_PAGE[path];
   return { page: page || 'home' };
 }
 
-function buildHash(page: string, extra?: string): string {
-  if (page === 'detail' && extra) return `#/produto/${extra}`;
-  if (page === 'store' && extra) return `#/loja/${extra}`;
-  return `#${PAGE_TO_HASH[page] || '/'}`;
+function buildPath(page: string, extra?: string): string {
+  if (page === 'detail' && extra) return `/produto/${extra}`;
+  if (page === 'store' && extra) return `/loja/${extra}`;
+  return PAGE_TO_HASH[page] || '/';
 }
 
 const PAGE_TITLES: Record<string, string> = {
@@ -124,13 +135,13 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
 };
 
 function AppContent() {
-  const initialRoute = parseHash(window.location.hash);
+  const initialRoute = parseRoute(window.location.pathname, window.location.hash);
   const [currentPage, setCurrentPage] = useState<string>(initialRoute.page);
 
-  // Update the browser hash without triggering the hashchange listener
-  const pushHash = useCallback((hash: string) => {
-    if (window.location.hash !== hash) {
-      window.history.pushState(null, '', hash);
+  // Update the browser URL without reloading
+  const pushPath = useCallback((path: string) => {
+    if (window.location.pathname + window.location.search !== path) {
+      window.history.pushState(null, '', path);
     }
   }, []);
 
@@ -140,8 +151,8 @@ function AppContent() {
       fetchData();
     }
     setCurrentPage(page);
-    pushHash(buildHash(page));
-  }, [pushHash]);
+    pushPath(buildPath(page));
+  }, [pushPath]);
   const { user, isAdmin, loading: authLoading, isRecoveringPassword } = useAuth();
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -177,11 +188,11 @@ function AppContent() {
     fetchSettings();
 
     // Listen for browser back/forward navigation
-    const onHashChange = () => {
+    const onRouteChange = () => {
       if (isRecoveringPassword || window.location.hash.includes('recovery') || window.location.hash.includes('type=recovery')) {
         return;
       }
-      const route = parseHash(window.location.hash);
+      const route = parseRoute(window.location.pathname, window.location.hash);
       setCurrentPage(route.page);
       if (route.productId) {
         setSelectedProductId(route.productId);
@@ -190,8 +201,12 @@ function AppContent() {
         setInitialStoreCategory(route.categoryId);
       }
     };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
+    window.addEventListener('popstate', onRouteChange);
+    window.addEventListener('hashchange', onRouteChange);
+    return () => {
+      window.removeEventListener('popstate', onRouteChange);
+      window.removeEventListener('hashchange', onRouteChange);
+    };
   }, [isRecoveringPassword]);
 
   const fetchSettings = async () => {
@@ -265,11 +280,11 @@ function AppContent() {
   const [directProduct, setDirectProduct] = useState<Product | null>(null);
   useEffect(() => {
     if (currentPage === 'detail' && selectedProductId) {
-      const found = products.find(p => p.id === selectedProductId);
+      const found = products.find(p => p.id === selectedProductId || slugify(p.name) === selectedProductId);
       if (found) {
         setDirectProduct(null); // use the one from products array
-      } else {
-        // Product not in memory, fetch it directly
+      } else if (/^[0-9a-f-]{36}$/i.test(selectedProductId)) {
+        // Product not in memory, fetch it directly by UUID
         supabase.from('products').select('*').eq('id', selectedProductId).single()
           .then(({ data }) => {
             if (data) setDirectProduct(data);
@@ -278,17 +293,39 @@ function AppContent() {
     }
   }, [currentPage, selectedProductId, products]);
 
-  const selectedProduct = products.find(p => p.id === selectedProductId) || directProduct;
+  const selectedProduct = products.find(p => p.id === selectedProductId || slugify(p.name) === selectedProductId) || directProduct;
 
   useEffect(() => {
     let title = PAGE_TITLES[currentPage] || 'Socalcos Vinhos & Gourmet';
     let description = PAGE_DESCRIPTIONS[currentPage] || 'Descubra a herança líquida do Porto. Uma coleção onde a tradição encontra a excelência contemporânea.';
 
+    const existingJsonLd = document.getElementById('product-jsonld');
     if (currentPage === 'detail' && selectedProduct) {
       title = `${selectedProduct.name} | Socalcos Vinhos & Gourmet`;
       if (selectedProduct.description) {
         description = selectedProduct.description;
       }
+      const jsonLdScript = existingJsonLd || document.createElement('script');
+      jsonLdScript.id = 'product-jsonld';
+      jsonLdScript.setAttribute('type', 'application/ld+json');
+      jsonLdScript.textContent = JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'Product',
+        name: selectedProduct.name,
+        description: selectedProduct.description || description,
+        image: selectedProduct.image_url || undefined,
+        offers: {
+          '@type': 'Offer',
+          price: selectedProduct.price,
+          priceCurrency: 'EUR',
+          availability: selectedProduct.stock > 0 ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock',
+        },
+      });
+      if (!existingJsonLd) {
+        document.head.appendChild(jsonLdScript);
+      }
+    } else if (existingJsonLd) {
+      existingJsonLd.remove();
     }
 
     document.title = title;
@@ -299,21 +336,23 @@ function AppContent() {
   }, [currentPage, selectedProduct]);
 
   const handleProductSelect = (id: string) => {
+    const product = products.find(p => p.id === id);
+    const slugOrId = product ? slugify(product.name) : id;
     setSelectedProductId(id);
     setCurrentPage('detail');
-    pushHash(buildHash('detail', id));
+    pushPath(buildPath('detail', slugOrId));
   };
 
   const handleCheckout = () => {
     setIsCartOpen(false);
     setCurrentPage('checkout');
-    pushHash(buildHash('checkout'));
+    pushPath(buildPath('checkout'));
   };
 
   const completeOrder = () => {
     setCartItems([]);
     setCurrentPage('success');
-    pushHash(buildHash('success'));
+    pushPath(buildPath('success'));
   };
 
   const handleSearch = (query: string) => {
@@ -339,7 +378,7 @@ function AppContent() {
               onSelectCategory={(id) => {
                 setInitialStoreCategory(id);
                 setCurrentPage('store');
-                pushHash(buildHash('store', id));
+                pushPath(buildPath('store', id));
               }} 
             />
             <Favorites onSelectProduct={handleProductSelect} onAddToCart={addToCart} products={products} />
